@@ -100,25 +100,58 @@ log("SMOKE_SECONDS", round(time.time() - t0, 1))
 log("SMOKE_REPLY", resp["choices"][0]["message"]["content"][:500])
 log("SMOKE_USAGE", resp.get("usage"))
 
-tun_log = open("/tmp/cloudflared.log", "w")
-tun = subprocess.Popen(["/tmp/cloudflared", "tunnel", "--url", "http://127.0.0.1:8080",
-                        "--no-autoupdate"],
-                       stdout=tun_log, stderr=subprocess.STDOUT)
+run("ls -la /tmp/cloudflared; /tmp/cloudflared --version || true")
 url = None
-for _ in range(120):
-    time.sleep(1)
-    try:
-        text = open("/tmp/cloudflared.log").read()
-    except Exception:
-        text = ""
-    m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", text)
-    if m:
-        url = m.group(0)
-        print("TUNNEL_URL=" + url, flush=True)
-        print("OPENAI_BASE=" + url + "/v1", flush=True)
+tun = None
+for attempt in range(3):
+    log("tunnel attempt", attempt + 1)
+    tun_log = open("/tmp/cloudflared.log", "w")
+    tun = subprocess.Popen(["/tmp/cloudflared", "tunnel", "--url", "http://127.0.0.1:8080",
+                            "--no-autoupdate", "--protocol", "http2"],
+                           stdout=tun_log, stderr=subprocess.STDOUT)
+    for _ in range(90):
+        time.sleep(1)
+        if tun.poll() is not None:
+            break
+        try:
+            text = open("/tmp/cloudflared.log").read()
+        except Exception:
+            text = ""
+        m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", text)
+        if m:
+            url = m.group(0)
+            break
+    if url:
         break
+    log("tunnel attempt failed, log tail:", open("/tmp/cloudflared.log").read()[-1500:])
+    try:
+        tun.kill()
+    except Exception:
+        pass
+    time.sleep(5)
 if not url:
-    log("TUNNEL_NO_URL", open("/tmp/cloudflared.log").read()[-2000:])
+    log("cloudflare failed, trying localhost.run ssh tunnel")
+    tun_log = open("/tmp/localhostrun.log", "w")
+    tun = subprocess.Popen(["ssh", "-o", "StrictHostKeyChecking=no", "-o", "ServerAliveInterval=30",
+                            "-R", "80:127.0.0.1:8080", "nokey@localhost.run"],
+                           stdout=tun_log, stderr=subprocess.STDOUT)
+    for _ in range(90):
+        time.sleep(1)
+        if tun.poll() is not None:
+            break
+        try:
+            text = open("/tmp/localhostrun.log").read()
+        except Exception:
+            text = ""
+        m = re.search(r"https://[a-z0-9-]+\.lhr\.life", text)
+        if m:
+            url = m.group(0)
+            break
+    if not url:
+        log("TUNNEL_NO_URL localhostrun tail:", open("/tmp/localhostrun.log").read()[-1500:])
+if url:
+    print("TUNNEL_URL=" + url, flush=True)
+    print("OPENAI_BASE=" + url + "/v1", flush=True)
 
 log("KEEPALIVE_START tunnel=", url)
 while True:
