@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Kaggle T4x2 deploy: Qwen4-35B-A3B-Uncensored AD-IQ4_XS v6 + Repair LoRA
+llama.cpp server + Cloudflare quick tunnel. Prints TUNNEL_URL and API_KEY lines.
+"""
+import os, subprocess, sys, time, secrets, re, threading, json, urllib.request
+
+def log(*a):
+    print("[deploy]", *a, flush=True)
+
+def run(cmd, **kw):
+    log("$", " ".join(cmd) if isinstance(cmd, list) else cmd)
+    return subprocess.run(cmd, shell=isinstance(cmd, str), check=True, **kw)
+
+log("disk/gpu:"); run("df -h /tmp /kaggle/working; nvidia-smi -L; free -g | head -2; nproc")
+
+MODEL_DIR = "/tmp/model"; os.makedirs(MODEL_DIR, exist_ok=True)
+BASE = "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/v6/"
+FILES = {
+ "Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf": 22.63e9,
+ "Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00002-of-00002.gguf": 12.80e9,
+ "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf": 0,
+}
+for f, approx in FILES.items():
+    dest = os.path.join(MODEL_DIR, f)
+    if os.path.exists(dest) and os.path.getsize(dest) > approx * 0.95 and os.path.getsize(dest) > 1000:
+        log("exists", f, os.path.getsize(dest)); continue
+    run(["wget", "-q", "-O", dest + ".part", BASE + f])
+    os.rename(dest + ".part", dest)
+    log("downloaded", f, os.path.getsize(dest))
+
+if not os.path.exists("/tmp/llama.cpp/build/bin/llama-server"):
+    if not os.path.exists("/tmp/llama.cpp"):
+        run("git clone --depth 1 https://github.com/ggml-org/llama.cpp /tmp/llama.cpp")
+    run("cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build -DBUILD_SHARED_LIBS=OFF "
+        "-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DCMAKE_BUILD_TYPE=Release")
+    run(f"cmake --build /tmp/llama.cpp/build --config Release -j{os.cpu_count()} --target llama-server")
+run("/tmp/llama.cpp/build/bin/llama-server --version || true")
+
+if not os.path.exists("/tmp/cloudflared"):
+    run("wget -q -O /tmp/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x /tmp/cloudflared")
+
+API_KEY = os.environ.get("QWEN_API_KEY") or ("qwen4-" + secrets.token_hex(16))
+print("API_KEY=" + API_KEY, flush=True)
+
+server_cmd = [
+ "/tmp/llama.cpp/build/bin/llama-server",
+ "-m", os.path.join(MODEL_DIR, "Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf"),
+ "--lora", os.path.join(MODEL_DIR, "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf"),
+ "-ngl", "99", "--split-mode", "layer", "--tensor-split", "50,50",
+ "--load-mode", "mmap", "--lazy-mode", "on",
+ "-ot", "per_layer_token_embd=CPU",
+ "-c", "32768", "-np", "1", "-b", "2048", "-ub", "512",
+ "-fa", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
+ "--jinja", "--host", "127.0.0.1", "--port", "8080",
+ "--api-key", API_KEY,
+]
+log("starting server")
+srv = subprocess.Popen(server_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+
+def pump(p, tag):
+    for line in p.stdout:
+        print(tag, line.rstrip(), flush=True)
+threading.Thread(target=pump, args=(srv, "[server]"), daemon=True).start()
+
+deadline = time.time() + 1800
+ready = False
+while time.time() < deadline:
+    if srv.poll() is not None:
+        log("SERVER_EXITED code", srv.returncode); sys.exit(1)
+    try:
+        req = urllib.request.Request("http://127.0.0.1:8080/health",
+                                     headers={"Authorization": "Bearer " + API_KEY})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            body = r.read().decode()
+            log("health", r.status, body[:200])
+            if r.status == 200:
+                ready = True; break
+    except Exception:
+        pass
+    time.sleep(10)
+if not ready:
+    log("SERVER_NOT_READY"); sys.exit(1)
+log("SERVER_READY")
+run("nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv")
+
+payload = json.dumps({"model": "qwen4", "messages": [{"role": "user", "content": "用一句话介绍你自己"}],
+                      "max_tokens": 200, "temperature": 0.7}).encode()
+req = urllib.request.Request("http://127.0.0.1:8080/v1/chat/completions", data=payload,
+    headers={"Content-Type": "application/json", "Authorization": "Bearer " + API_KEY})
+t0 = time.time()
+with urllib.request.urlopen(req, timeout=600) as r:
+    resp = json.load(r)
+log("SMOKE_SECONDS", round(time.time() - t0, 1))
+log("SMOKE_REPLY", resp["choices"][0]["message"]["content"][:500])
+log("SMOKE_USAGE", resp.get("usage"))
+
+tun = subprocess.Popen(["/tmp/cloudflared", "tunnel", "--url", "http://127.0.0.1:8080",
+                        "--no-autoupdate"],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+url = None
+for line in tun.stdout:
+    print("[tunnel]", line.rstrip(), flush=True)
+    m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
+    if m and not url:
+        url = m.group(0)
+        print("TUNNEL_URL=" + url, flush=True)
+        print("OPENAI_BASE=" + url + "/v1", flush=True)
+        break
+threading.Thread(target=pump, args=(tun, "[tunnel]"), daemon=True).start()
+
+log("KEEPALIVE_START tunnel=", url)
+while True:
+    if srv.poll() is not None:
+        log("SERVER_EXITED code", srv.returncode); break
+    if tun.poll() is not None:
+        log("TUNNEL_EXITED code", tun.returncode); break
+    time.sleep(60)
+    log("alive", time.strftime("%H:%M:%S"))
