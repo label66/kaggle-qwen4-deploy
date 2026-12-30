@@ -24,7 +24,7 @@ for f, approx in FILES.items():
     dest = os.path.join(MODEL_DIR, f)
     if os.path.exists(dest) and os.path.getsize(dest) > approx * 0.95 and os.path.getsize(dest) > 1000:
         log("exists", f, os.path.getsize(dest)); continue
-    run(["wget", "-q", "-O", dest + ".part", BASE + f])
+    run(["wget", "-nv", "-c", "--tries=10", "--timeout=30", "-O", dest + ".part", BASE + f])
     os.rename(dest + ".part", dest)
     log("downloaded", f, os.path.getsize(dest))
 
@@ -37,10 +37,11 @@ if not os.path.exists("/tmp/llama-server"):
         "-DCMAKE_EXE_LINKER_FLAGS='-Wl,--allow-shlib-undefined'")
     run(f"cmake --build /tmp/llama.cpp/build --config Release -j{os.cpu_count()} --target llama-server")
     run("cp /tmp/llama.cpp/build/bin/llama-server /tmp/llama-server && rm -rf /tmp/llama.cpp")
+    os.environ.pop("LIBRARY_PATH", None)
 run("/tmp/llama-server --version || true")
 
 if not os.path.exists("/tmp/cloudflared"):
-    run("wget -q -O /tmp/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x /tmp/cloudflared")
+    run("wget -nv -c --tries=10 --timeout=30 -O /tmp/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x /tmp/cloudflared")
 
 API_KEY = os.environ.get("QWEN_API_KEY") or ("qwen4-" + secrets.token_hex(16))
 print("API_KEY=" + API_KEY, flush=True)
@@ -120,8 +121,8 @@ if not url:
 log("KEEPALIVE_START tunnel=", url)
 while True:
     if srv.poll() is not None:
-        log("SERVER_EXITED code", srv.returncode); break
+        log("SERVER_EXITED code", srv.returncode); sys.exit(1)
     if tun.poll() is not None:
-        log("TUNNEL_EXITED code", tun.returncode); break
-    time.sleep(60)
+        log("TUNNEL_EXITED code", tun.returncode); sys.exit(1)
+    time.sleep(30)
     log("alive", time.strftime("%H:%M:%S"))
