@@ -58,6 +58,7 @@ server_cmd = [
  "--jinja", "--host", "127.0.0.1", "--port", "8080",
  "--api-key", API_KEY,
 ]
+os.environ.pop("LIBRARY_PATH", None)
 log("starting server")
 srv = subprocess.Popen(server_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
 
