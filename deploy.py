@@ -33,7 +33,8 @@ if not os.path.exists("/tmp/llama-server"):
         run("git clone --depth 1 https://github.com/ggml-org/llama.cpp /tmp/llama.cpp")
     os.environ["LIBRARY_PATH"] = "/usr/local/cuda/lib64/stubs:" + os.environ.get("LIBRARY_PATH","")
     run("cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build -DBUILD_SHARED_LIBS=OFF "
-        "-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DCMAKE_BUILD_TYPE=Release "
+        "-DGGML_CUDA=ON -DGGML_CUDA_NO_VMM=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DCMAKE_BUILD_TYPE=Release "
+        "-DCUDAToolkit_ROOT=/usr/local/cuda -DCMAKE_LIBRARY_PATH=/usr/local/cuda/lib64/stubs "
         "-DCMAKE_EXE_LINKER_FLAGS='-Wl,--allow-shlib-undefined'")
     run(f"cmake --build /tmp/llama.cpp/build --config Release -j{os.cpu_count()} --target llama-server")
     run("cp /tmp/llama.cpp/build/bin/llama-server /tmp/llama-server && rm -rf /tmp/llama.cpp")
