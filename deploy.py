@@ -28,13 +28,16 @@ for f, approx in FILES.items():
     os.rename(dest + ".part", dest)
     log("downloaded", f, os.path.getsize(dest))
 
-if not os.path.exists("/tmp/llama.cpp/build/bin/llama-server"):
+if not os.path.exists("/tmp/llama-server"):
     if not os.path.exists("/tmp/llama.cpp"):
         run("git clone --depth 1 https://github.com/ggml-org/llama.cpp /tmp/llama.cpp")
+    os.environ["LIBRARY_PATH"] = "/usr/local/cuda/lib64/stubs:" + os.environ.get("LIBRARY_PATH","")
     run("cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build -DBUILD_SHARED_LIBS=OFF "
-        "-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DCMAKE_BUILD_TYPE=Release")
+        "-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DCMAKE_BUILD_TYPE=Release "
+        "-DCMAKE_EXE_LINKER_FLAGS='-Wl,--allow-shlib-undefined'")
     run(f"cmake --build /tmp/llama.cpp/build --config Release -j{os.cpu_count()} --target llama-server")
-run("/tmp/llama.cpp/build/bin/llama-server --version || true")
+    run("cp /tmp/llama.cpp/build/bin/llama-server /tmp/llama-server && rm -rf /tmp/llama.cpp")
+run("/tmp/llama-server --version || true")
 
 if not os.path.exists("/tmp/cloudflared"):
     run("wget -q -O /tmp/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x /tmp/cloudflared")
@@ -43,7 +46,7 @@ API_KEY = os.environ.get("QWEN_API_KEY") or ("qwen4-" + secrets.token_hex(16))
 print("API_KEY=" + API_KEY, flush=True)
 
 server_cmd = [
- "/tmp/llama.cpp/build/bin/llama-server",
+ "/tmp/llama-server",
  "-m", os.path.join(MODEL_DIR, "Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf"),
  "--lora", os.path.join(MODEL_DIR, "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf"),
  "-ngl", "99", "--split-mode", "layer", "--tensor-split", "50,50",
@@ -94,19 +97,25 @@ log("SMOKE_SECONDS", round(time.time() - t0, 1))
 log("SMOKE_REPLY", resp["choices"][0]["message"]["content"][:500])
 log("SMOKE_USAGE", resp.get("usage"))
 
+tun_log = open("/tmp/cloudflared.log", "w")
 tun = subprocess.Popen(["/tmp/cloudflared", "tunnel", "--url", "http://127.0.0.1:8080",
                         "--no-autoupdate"],
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+                       stdout=tun_log, stderr=subprocess.STDOUT)
 url = None
-for line in tun.stdout:
-    print("[tunnel]", line.rstrip(), flush=True)
-    m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
-    if m and not url:
+for _ in range(120):
+    time.sleep(1)
+    try:
+        text = open("/tmp/cloudflared.log").read()
+    except Exception:
+        text = ""
+    m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", text)
+    if m:
         url = m.group(0)
         print("TUNNEL_URL=" + url, flush=True)
         print("OPENAI_BASE=" + url + "/v1", flush=True)
         break
-threading.Thread(target=pump, args=(tun, "[tunnel]"), daemon=True).start()
+if not url:
+    log("TUNNEL_NO_URL", open("/tmp/cloudflared.log").read()[-2000:])
 
 log("KEEPALIVE_START tunnel=", url)
 while True:
