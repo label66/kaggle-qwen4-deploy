@@ -29,6 +29,37 @@ for f, approx in FILES.items():
     log("downloaded", f, os.path.getsize(dest))
 
 if not os.path.exists("/tmp/llama-server"):
+    # Fast path: official prebuilt CUDA binary (skips ~35min compile).
+    # Falls back to source build below if download or device check fails.
+    try:
+        REL = "https://github.com/ggml-org/llama.cpp/releases/download/b13833/"
+        run("mkdir -p /tmp/llama-prebuilt && cd /tmp/llama-prebuilt && "
+            "wget -nv -c --tries=5 --timeout=30 " + REL + "llama-b13833-bin-ubuntu-cuda-12.8-x64.tar.gz && "
+            "wget -nv -c --tries=5 --timeout=30 " + REL + "cudart-llama-b13833-bin-ubuntu-cuda-12.8-x64.tar.gz && "
+            "tar xzf llama-b13833-bin-ubuntu-cuda-12.8-x64.tar.gz && "
+            "tar xzf cudart-llama-b13833-bin-ubuntu-cuda-12.8-x64.tar.gz && "
+            "find /tmp/llama-prebuilt -name llama-server -type f")
+        found = subprocess.check_output(
+            "find /tmp/llama-prebuilt -name llama-server -type f | head -1",
+            shell=True, text=True).strip()
+        if not found:
+            raise RuntimeError("prebuilt llama-server not found after extract")
+        libdir = os.path.dirname(found)
+        env = dict(os.environ, LD_LIBRARY_PATH=libdir + ":/tmp/llama-prebuilt:" +
+                   os.environ.get("LD_LIBRARY_PATH", ""))
+        out = subprocess.run([found, "--list-devices"], capture_output=True,
+                             text=True, timeout=120, env=env)
+        log("prebuilt --list-devices rc", out.returncode,
+            (out.stdout + out.stderr)[-800:])
+        if out.returncode != 0 or "CUDA" not in (out.stdout + out.stderr):
+            raise RuntimeError("prebuilt binary cannot see CUDA device")
+        os.environ["LD_LIBRARY_PATH"] = env["LD_LIBRARY_PATH"]
+        run(f"cp {found} /tmp/llama-server && chmod +x /tmp/llama-server")
+        log("PREBUILT_OK", found)
+    except Exception as e:
+        log("PREBUILT_FAILED, falling back to source build:", e)
+        os.environ.pop("LD_LIBRARY_PATH", None)
+if not os.path.exists("/tmp/llama-server"):
     if not os.path.exists("/tmp/llama.cpp"):
         run("git clone --depth 1 https://github.com/ggml-org/llama.cpp /tmp/llama.cpp")
     os.environ["LIBRARY_PATH"] = "/usr/local/cuda/lib64/stubs:" + os.environ.get("LIBRARY_PATH","")
